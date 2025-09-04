@@ -18,7 +18,10 @@ if (isset($_SESSION['user_id'])) {
     exit;
 }
 
+require_once 'config/config.php';
 require_once 'config/database.php';
+require_once 'includes/functions.php';
+require_once 'includes/auth.php';
 
 $error = '';
 
@@ -32,34 +35,53 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (empty($username) || empty($password)) {
         $error = 'Bitte alle Felder ausfüllen.';
     } else {
-        try {
-            $db = getDB();
-            $stmt = $db->prepare("
-                SELECT id, username, email, password_hash, business_name 
-                FROM users 
-                WHERE username = :username AND is_active = 1
-                LIMIT 1
-            ");
-            $stmt->bindParam(':username', $username);
-            $stmt->execute();
-            $user = $stmt->fetch();
-            
-            if ($user && $password === $user['password_hash']) {
-                $_SESSION['user_id'] = $user['id'];
-                $_SESSION['username'] = $user['username'];
-                $_SESSION['business_name'] = $user['business_name'];
+        $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+        
+        // Rate Limiting prüfen
+        if (!checkLoginAttempts($username, $ip)) {
+            $error = 'Zu viele fehlgeschlagene Anmeldeversuche. Bitte versuchen Sie es in 15 Minuten erneut.';
+        } else {
+            try {
+                $db = getDB();
+                $stmt = $db->prepare("
+                    SELECT id, username, email, password_hash, business_name 
+                    FROM users 
+                    WHERE username = :username AND is_active = 1
+                    LIMIT 1
+                ");
+                $stmt->bindParam(':username', $username);
+                $stmt->execute();
+                $user = $stmt->fetch();
                 
-                $updateStmt = $db->prepare("UPDATE users SET last_login = NOW() WHERE id = :user_id");
-                $updateStmt->bindParam(':user_id', $user['id']);
-                $updateStmt->execute();
-                
-                header('Location: dashboard.php');
-                exit;
-            } else {
-                $error = 'Ungültige Anmeldedaten.';
+                if ($user && verifyPassword($password, $user['password_hash'])) {
+                    $_SESSION['user_id'] = $user['id'];
+                    $_SESSION['username'] = $user['username'];
+                    $_SESSION['business_name'] = $user['business_name'];
+                    $_SESSION['last_activity'] = time();
+                    $_SESSION['csrf_token'] = generateCSRFToken();
+                    
+                    $updateStmt = $db->prepare("UPDATE users SET last_login = NOW() WHERE id = :user_id");
+                    $updateStmt->bindParam(':user_id', $user['id']);
+                    $updateStmt->execute();
+                    
+                    // Activity loggen
+                    logActivity($user['id'], 'user_login', [
+                        'ip_address' => $ip,
+                        'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? 'unknown'
+                    ]);
+                    
+                    header('Location: dashboard.php');
+                    exit;
+                } else {
+                    $error = 'Ungültige Anmeldedaten.';
+                    
+                    // Fehlgeschlagene Anmeldung loggen
+                    logFailedLogin($username, $ip);
+                }
+            } catch (Exception $e) {
+                $error = 'Datenbankfehler: ' . $e->getMessage();
+                error_log("Login database error: " . $e->getMessage());
             }
-        } catch (Exception $e) {
-            $error = 'Datenbankfehler: ' . $e->getMessage();
         }
     }
 }
