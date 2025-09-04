@@ -1,17 +1,22 @@
 <?php
 /**
  * Pablogate Digital Signage Player
- * Version 1.0
+ * Version 2.0 - Playlist-basiert
  */
 
 header('Content-Type: text/html; charset=utf-8');
 
+require_once 'config/config.php';
 require_once 'config/database.php';
 require_once 'includes/media_functions.php';
+require_once 'includes/playlist_functions.php';
+require_once 'includes/functions.php';
 
 $error = '';
 $media = [];
 $userId = null;
+$deviceInfo = null;
+$playlistInfo = null;
 
 // Token-Validierung
 if (!isset($_GET['token']) || empty($_GET['token'])) {
@@ -22,11 +27,18 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
     try {
         $db = getDB();
         
-        // User anhand Token finden
+        // Device-Info mit Playlist laden
         $stmt = $db->prepare("
-            SELECT user_id, device_name, last_seen 
-            FROM user_devices 
-            WHERE device_token = :token AND is_active = 1
+            SELECT 
+                ud.user_id, 
+                ud.device_name, 
+                ud.current_playlist_id,
+                ud.last_seen,
+                p.name as playlist_name,
+                p.description as playlist_description
+            FROM user_devices ud
+            LEFT JOIN playlists p ON ud.current_playlist_id = p.id
+            WHERE ud.device_token = :token AND ud.is_active = 1
         ");
         $stmt->bindParam(':token', $token);
         $stmt->execute();
@@ -34,27 +46,45 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
         
         if ($device) {
             $userId = $device['user_id'];
+            $deviceInfo = $device;
             
-            // Last-Seen-Timestamp aktualisieren
-            $updateStmt = $db->prepare("
-                UPDATE user_devices 
-                SET last_seen = NOW(), is_online = 1 
-                WHERE device_token = :token
-            ");
-            $updateStmt->bindParam(':token', $token);
-            $updateStmt->execute();
+            // Device als online markieren
+            updateDeviceOnlineStatus($token);
             
-            // Aktive Medien für Player laden (max 10)
-            $stmt = $db->prepare("
-                SELECT display_name, stored_filename, file_type, display_duration, upload_date
-                FROM media 
-                WHERE user_id = :user_id AND is_active = 1 
-                ORDER BY sort_order ASC, upload_date ASC
-                LIMIT 10
-            ");
-            $stmt->bindParam(':user_id', $userId);
-            $stmt->execute();
-            $media = $stmt->fetchAll();
+            // Playlist-Media laden falls Playlist zugewiesen
+            if ($device['current_playlist_id']) {
+                $media = getPlaylistMedia($device['current_playlist_id'], $userId);
+                $playlistInfo = [
+                    'id' => $device['current_playlist_id'],
+                    'name' => $device['playlist_name'],
+                    'description' => $device['playlist_description']
+                ];
+            } else {
+                // Fallback: Alle aktiven Medien des Users
+                $stmt = $db->prepare("
+                    SELECT 
+                        display_name, 
+                        stored_filename, 
+                        file_type, 
+                        mime_type,
+                        display_duration, 
+                        upload_date
+                    FROM media 
+                    WHERE user_id = :user_id AND is_active = 1 
+                    ORDER BY sort_order ASC, upload_date ASC
+                    LIMIT 20
+                ");
+                $stmt->bindParam(':user_id', $userId);
+                $stmt->execute();
+                $media = $stmt->fetchAll();
+            }
+            
+            // Logging
+            logActivity($userId, 'player_access', [
+                'device_name' => $device['device_name'],
+                'playlist_id' => $device['current_playlist_id'],
+                'media_count' => count($media)
+            ]);
             
         } else {
             $error = 'Ungültiger oder inaktiver Player-Token';
@@ -62,6 +92,7 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
         
     } catch (Exception $e) {
         $error = 'Fehler beim Laden der Player-Daten: ' . $e->getMessage();
+        error_log("Player error: " . $e->getMessage());
     }
 }
 ?>
@@ -260,12 +291,19 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
         <script>
             // Player-Konfiguration
             const mediaItems = <?= json_encode(array_values($media)) ?>;
+            const deviceInfo = <?= json_encode($deviceInfo) ?>;
+            const playlistInfo = <?= json_encode($playlistInfo) ?>;
+            
             let currentIndex = 0;
             let mediaLoadedCount = 0;
             let slideTimer = null;
             let isPlaying = false;
+            let heartbeatInterval = null;
+            let countdownInterval = null;
             
             console.log('Player loaded with', mediaItems.length, 'media items');
+            console.log('Device:', deviceInfo?.device_name);
+            console.log('Playlist:', playlistInfo?.name || 'Keine Playlist');
             
             // Media-Load-Handler
             function handleMediaLoad(index) {
@@ -291,6 +329,14 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
                 // Erstes Medium anzeigen
                 showMedia(0);
                 isPlaying = true;
+                
+                // Heartbeat starten
+                startHeartbeat();
+                
+                // Auto-Vollbild nach kurzer Verzögerung
+                setTimeout(() => {
+                    enterFullscreen();
+                }, 2000);
             }
             
             // Medium anzeigen
@@ -307,27 +353,35 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
                     currentIndex = index;
                     
                     // Info aktualisieren
-                    const currentMediaSpan = document.getElementById('currentMedia');
-                    if (currentMediaSpan) {
-                        currentMediaSpan.textContent = index + 1;
-                    }
+                    updatePlayerInfo();
                     
                     // Video abspielen falls nötig
                     const video = mediaElement.querySelector('video');
                     if (video) {
                         video.currentTime = 0;
                         video.play().catch(e => console.log('Video play failed:', e));
-                    }
-                    
-                    // Timer für nächstes Medium (nur bei Bildern)
-                    if (!video) {
-                        const duration = parseInt(mediaElement.dataset.duration) * 1000;
-                        startCountdown(parseInt(mediaElement.dataset.duration));
+                        
+                        // Video-Ende-Event
+                        video.onended = () => {
+                            nextMedia();
+                        };
+                    } else {
+                        // Bild-Timer starten
+                        const duration = parseInt(mediaElement.dataset.duration) || 10;
+                        startCountdown(duration);
                         
                         slideTimer = setTimeout(() => {
                             nextMedia();
-                        }, duration);
+                        }, duration * 1000);
                     }
+                }
+            }
+            
+            // Player-Info aktualisieren
+            function updatePlayerInfo() {
+                const currentMediaSpan = document.getElementById('currentMedia');
+                if (currentMediaSpan) {
+                    currentMediaSpan.textContent = currentIndex + 1;
                 }
             }
             
@@ -336,6 +390,11 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
                 if (slideTimer) {
                     clearTimeout(slideTimer);
                     slideTimer = null;
+                }
+                
+                if (countdownInterval) {
+                    clearInterval(countdownInterval);
+                    countdownInterval = null;
                 }
                 
                 const nextIndex = (currentIndex + 1) % mediaItems.length;
@@ -351,14 +410,32 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
                 let remaining = seconds;
                 timeSpan.textContent = remaining;
                 
-                const countdownInterval = setInterval(() => {
+                countdownInterval = setInterval(() => {
                     remaining--;
                     if (timeSpan) timeSpan.textContent = remaining;
                     
                     if (remaining <= 0) {
                         clearInterval(countdownInterval);
+                        countdownInterval = null;
                     }
                 }, 1000);
+            }
+            
+            // Heartbeat für Server-Kommunikation
+            function startHeartbeat() {
+                heartbeatInterval = setInterval(() => {
+                    fetch('api/heartbeat.php', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                        },
+                        body: JSON.stringify({
+                            token: '<?= $token ?>',
+                            current_media: currentIndex,
+                            status: 'playing'
+                        })
+                    }).catch(e => console.log('Heartbeat failed:', e));
+                }, 30000); // Alle 30 Sekunden
             }
             
             // Auto-Vollbild versuchen (für Pi)
@@ -380,9 +457,15 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
                     case ' ':
                         nextMedia();
                         break;
+                    case 'ArrowLeft':
+                        previousMedia();
+                        break;
                     case 'f':
                     case 'F11':
                         enterFullscreen();
+                        break;
+                    case 'p':
+                        togglePlayPause();
                         break;
                     case 'Escape':
                         if (confirm('Player beenden?')) {
@@ -391,6 +474,37 @@ if (!isset($_GET['token']) || empty($_GET['token'])) {
                         break;
                 }
             });
+            
+            // Vorheriges Medium
+            function previousMedia() {
+                if (slideTimer) {
+                    clearTimeout(slideTimer);
+                    slideTimer = null;
+                }
+                
+                if (countdownInterval) {
+                    clearInterval(countdownInterval);
+                    countdownInterval = null;
+                }
+                
+                const prevIndex = currentIndex === 0 ? mediaItems.length - 1 : currentIndex - 1;
+                console.log('Previous media:', prevIndex);
+                showMedia(prevIndex);
+            }
+            
+            // Play/Pause umschalten
+            function togglePlayPause() {
+                isPlaying = !isPlaying;
+                if (isPlaying) {
+                    startHeartbeat();
+                } else {
+                    if (heartbeatInterval) {
+                        clearInterval(heartbeatInterval);
+                        heartbeatInterval = null;
+                    }
+                }
+                console.log('Player', isPlaying ? 'playing' : 'paused');
+            }
             
             // Error-Handler für Medien
             document.querySelectorAll('img, video').forEach(media => {

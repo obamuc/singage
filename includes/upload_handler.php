@@ -120,26 +120,32 @@ function handleFileUpload() {
                 if (move_uploaded_file($fileTmpName, $uploadPath)) {
                     // In Datenbank speichern mit relativem Pfad
                     if (saveMediaToDB($_SESSION['user_id'], $originalName, $displayName, $relativeStoredPath, $extension, $fileSize, $mimeType, $fileType)) {
-						try {
-							$db = getDB();
-							$mediaId = $db->lastInsertId();
-							
-							// Wenn wir in einem Playlist-Context sind, Media automatisch hinzufügen
-							if (isset($_GET['id']) && !empty($_GET['id'])) {
-								$playlistId = (int)$_GET['id'];
-								addMediaToPlaylist($playlistId, $mediaId, $_SESSION['user_id']);
-							}
-						} catch (Exception $e) {
-							error_log("Playlist-Zuordnung Fehler: " . $e->getMessage());
-						}
+                        try {
+                            $db = getDB();
+                            $mediaId = $db->lastInsertId();
+                            
+                            // Wenn wir in einem Playlist-Context sind, Media automatisch hinzufügen
+                            if (isset($_GET['id']) && !empty($_GET['id'])) {
+                                $playlistId = (int)$_GET['id'];
+                                addMediaToPlaylist($playlistId, $mediaId, $_SESSION['user_id']);
+                            }
+                            
+                            // Storage-Usage aktualisieren
+                            $updateStmt = $db->prepare("
+                                UPDATE users 
+                                SET storage_used = storage_used + :file_size 
+                                WHERE id = :user_id
+                            ");
+                            $updateStmt->bindParam(':file_size', $fileSize);
+                            $updateStmt->bindParam(':user_id', $_SESSION['user_id']);
+                            $updateStmt->execute();
+                            
+                        } catch (Exception $e) {
+                            error_log("Post-upload processing error: " . $e->getMessage());
+                        }
 
-						$uploadedCount++;
-						$successFiles[] = $displayName;
                         $uploadedCount++;
                         $successFiles[] = $displayName;
-						if (isset($_SESSION['current_playlist_id'])) {
-								addMediaToPlaylist($_SESSION['current_playlist_id'], $mediaId, $_SESSION['user_id']);
-							}
                     } else {
                         // Bei DB-Fehler: Datei wieder löschen
                         unlink($uploadPath);
